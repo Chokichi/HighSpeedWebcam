@@ -1,66 +1,85 @@
 # High Speed WebCam
 
-A macOS app for recording video from high-speed USB cameras (like the Global Shutter Camera) at their full range of resolutions and frame rates.
+A macOS app for recording and playing back high-speed video from USB cameras (e.g. Global Shutter Camera) at full resolution and frame rate.
 
 ## Features
 
-- **All format support**: Record at every resolution/fps combination your camera offers
-- **640 fps at 160×120**: Full support for the highest frame rate mode
-- **Format picker**: Switch between resolutions (160×120 up to 1280×800) and frame rates (10–640 fps)
-- **Live preview**: See the camera feed before and during recording
-- **Recordings saved to Movies folder**: Files open in Finder when recording stops
+### Camera Tab
+- **All format support** — Record at every resolution/fps combination your camera offers (e.g. 160×120 @ 640 fps up to 1280×800 @ 120 fps)
+- **Recording formats** — H.264 (direct), ProRes (larger files, fewer drops), or ProRes → H.264 (capture ProRes, transcode on save)
+- **Live preview** — See the camera feed before and during recording
+- **Frame/drop stats** — Real-time display of frames written and estimated drops (including encoder backpressure)
+- **UVC controls** — Manual exposure, gain, brightness, contrast, etc. on compatible cameras
+- **Recording delay** — Optional countdown before recording starts
+- **Smart file names** — e.g. `HighSpeed_120p_640fps_260311-1430.mov` (resolution, fps, date-time)
+
+### Player Tab
+- **Playback** — Open and play MOV/MP4 files with frame-accurate stepping
+- **Playback speed** — Choose 12, 24, 30, 60, or 120 fps for slow-motion playback
+- **Clip export** — Set in/out points and export clips at your choice of frame rate
+- **Loop modes** — No loop, loop full video, or loop in–out range
+- **Drop stats** — When viewing recordings from this app, shows expected fps and dropped frame count from metadata
+
+### Keyboard Shortcuts
+- **Space** — Start/stop recording (Camera) or play/pause (Player)
+- **← / →** — Step one frame back/forward (Player)
+- **i / o** — Set in/out point (Player)
+- **l** — Cycle loop mode (Player)
 
 ## Requirements
 
 - macOS 13 or later
-- Global Shutter Camera (or compatible UVC high-speed camera)
+- UVC-compatible high-speed camera (e.g. Global Shutter Camera)
 
 ## Building & Running
 
-### Option 1: Swift Package Manager (development)
+```bash
+./build-app.sh
+```
+
+This script will:
+1. Quit High Speed WebCam if it's already running
+2. Build the release binary
+3. Create the app bundle
+4. Launch the app
+
+On first launch, grant camera access when prompted.
+
+### Development
 
 ```bash
 swift run
 ```
 
-### Option 2: App Bundle (recommended)
-
-```bash
-chmod +x build-app.sh
-./build-app.sh
-open HighSpeedWebCam.app
-```
-
-The app bundle includes the camera usage permission prompt. On first launch, grant camera access when prompted.
-
 ## Usage
 
-1. Launch the app
-2. Select **Global Shutter Camera** from the Camera menu (or your high-speed camera)
-3. Choose a format from the Format menu (e.g., "160×120 @ 640 fps (420v)")
-4. Click **Start Recording** to begin
-5. Click **Stop Recording** when done — the file will open in Finder
+### Recording
+1. Open the **Camera** tab
+2. Select your camera and format (e.g. "160×120 @ 640 fps")
+3. Choose **Record as**: H.264, ProRes, or ProRes → H.264
+4. Optionally set a recording delay (seconds)
+5. Click **Start Recording** (or press Space)
+6. Click **Stop Recording** when done — the file opens in Finder
 
-Recordings are saved to `~/Movies/` with filenames like `HighSpeed 2025-03-10 14-30-00.mov`.
+Recordings are saved to `~/Movies/` (or your chosen folder). Filenames include resolution, fps, and timestamp, e.g. `HighSpeed_120p_640fps_260311-1430.mov`.
 
-## Available Formats (Global Shutter Camera)
+### Playback & Export
+1. Open the **Player** tab
+2. Click **Open Video…** or select a file from the sidebar
+3. Use the playback controls or step frame by frame
+4. Set in/out points with **Set In** (i) and **Set Out** (o) to define a clip
+5. Choose **Export clip at:** frame rate and click **Export Clip…**
 
-| Resolution | Frame Rate | Pixel Format |
-|------------|------------|--------------|
-| 160×120    | 640 fps    | 420v         |
-| 160×120    | 420 fps    | yuvs         |
-| 320×240    | 420 fps    | 420v         |
-| 320×240    | 120 fps    | yuvs         |
-| 640×400    | 210 fps    | 420v         |
-| 640×480    | 210 fps    | 420v         |
-| 800×600    | 120 fps    | 420v         |
-| 1024×768   | 120 fps    | 420v         |
-| 1280×720   | 120 fps    | 420v         |
-| 1280×800   | 120 fps    | 420v         |
-| ... and more |
+## Recording Format Tips
+
+- **H.264** — Smallest files; may drop frames at very high fps (e.g. 640 fps)
+- **ProRes** — Larger files; typically fewer drops; good for short bursts
+- **ProRes → H.264** — Best of both: fast ProRes capture, then H.264 output on save (adds a short transcode delay when stopping)
+
+For fewer dropped frames, connect the camera directly to your Mac (avoid USB hubs).
 
 ## Troubleshooting
 
-- **No formats shown**: Ensure the camera is connected and grant camera access in System Settings → Privacy & Security → Camera
-- **Recording fails**: Try a lower resolution/fps combination — very high frame rates need fast storage
-- **Preview is black**: The session may still be starting; wait a moment or reselect the format
+- **No formats shown** — Ensure the camera is connected and grant camera access in System Settings → Privacy & Security → Camera
+- **Dropped frames** — Try ProRes or ProRes → H.264; connect the camera directly; use a lower resolution
+- **Preview is black** — Wait a moment for the session to start, or reselect the format

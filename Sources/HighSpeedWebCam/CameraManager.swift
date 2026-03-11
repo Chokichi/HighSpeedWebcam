@@ -257,11 +257,14 @@ final class CameraManager: ObservableObject {
     }
 
     func startRecording() {
-        guard !isRecording, selectedFormat != nil else { return }
+        guard !isRecording, let format = selectedFormat else { return }
 
         let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-        let fileName = "HighSpeed \(dateFormatter.string(from: Date())).mov"
+        dateFormatter.dateFormat = "yyMMdd-HHmm"
+        let dateStr = dateFormatter.string(from: Date())
+        let res = "\(format.height)p"
+        let fps = Int(format.maxFps.rounded())
+        let fileName = "HighSpeed_\(res)_\(fps)fps_\(dateStr).mov"
         outputURL = saveDirectory.appendingPathComponent(fileName)
 
         guard outputURL != nil else { return }
