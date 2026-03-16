@@ -1,10 +1,15 @@
 import CoreMedia
 import SwiftUI
 
+private let seekModifierRangeClosed = 1...1000
+
 struct PlayerContentView: View {
     @ObservedObject var fileExplorer: FileExplorerState
     @ObservedObject var playerManager: VideoPlayerManager
+    @Binding var seekModifier: Int
     @State private var exportFrameRate: Double = 30
+    @State private var drawingShapes: [DrawableShape] = []
+    @State private var drawingTool: DrawingTool = .line
 
     var body: some View {
         HSplitView {
@@ -12,7 +17,12 @@ struct PlayerContentView: View {
                 .frame(minWidth: 180, idealWidth: 220, maxWidth: 300)
 
             VStack(spacing: 0) {
-                VideoPlayerView(player: playerManager.player)
+                ZStack(alignment: .topLeading) {
+                    VideoPlayerView(player: playerManager.player)
+                    PlayerDrawingOverlayView(shapes: $drawingShapes, tool: drawingTool)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(true)
+                }
                 .frame(minWidth: 320, minHeight: 240)
                 .background(Color.black)
 
@@ -43,6 +53,23 @@ struct PlayerContentView: View {
                             .truncationMode(.middle)
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Text("Draw:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $drawingTool) {
+                            Text("Line").tag(DrawingTool.line)
+                            Text("Circle").tag(DrawingTool.circle)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 120)
+                        Button("Clear") {
+                            drawingShapes = []
+                        }
+                        .disabled(drawingShapes.isEmpty)
+                    }
+                    .help("Draw lines and circles on the video")
                 }
 
                 if playerManager.player != nil {
@@ -72,19 +99,37 @@ struct PlayerContentView: View {
                         timeDisplay
                     }
 
+                    HStack(spacing: 8) {
+                        Text("Seek modifier (Shift+←/→):")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("", value: Binding(
+                            get: { seekModifier },
+                            set: { seekModifier = min(max($0, seekModifierRangeClosed.lowerBound), seekModifierRangeClosed.upperBound) }
+                        ), format: .number)
+                            .frame(width: 44)
+                        Text("×")
+                            .foregroundStyle(.secondary)
+                    }
+                    .help("Frames per step when holding Shift with arrow keys (saved between sessions)")
+
                     HStack {
-                        Text("Playback:")
-                        Picker("", selection: $playerManager.playbackFrameRate) {
-                            ForEach(VideoPlayerManager.playbackFrameRateOptions, id: \.self) { fps in
-                                Text("\(Int(fps)) fps").tag(fps)
+                        Text("Playback fps:")
+                        TextField("fps", value: $playerManager.playbackFrameRate, format: .number)
+                            .frame(width: 70)
+                            .onChange(of: playerManager.playbackFrameRate) { _ in
+                                if playerManager.isPlaying {
+                                    playerManager.play()
+                                }
                             }
-                        }
-                        .pickerStyle(.menu)
-                        .frame(width: 100)
-                        .onChange(of: playerManager.playbackFrameRate) { _ in
-                            if playerManager.isPlaying {
-                                playerManager.play()
+                            .help("Any value; negative = reverse playback")
+                        ForEach(VideoPlayerManager.playbackFrameRatePresets, id: \.self) { fps in
+                            Button("\(Int(fps))") {
+                                playerManager.playbackFrameRate = fps
+                                if playerManager.isPlaying { playerManager.play() }
                             }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
                         }
 
                         Text("Loop:")
@@ -124,15 +169,17 @@ struct PlayerContentView: View {
 
                     if playerManager.clipRange != nil {
                         HStack {
-                            Text("Export clip at:")
-                            Picker("", selection: $exportFrameRate) {
-                                ForEach(VideoPlayerManager.playbackFrameRateOptions, id: \.self) { fps in
-                                    Text("\(Int(fps)) fps").tag(fps)
+                            Text("Export clip at fps:")
+                            TextField("fps", value: $exportFrameRate, format: .number)
+                                .frame(width: 70)
+                                .help("Any value; negative = export reversed")
+                            ForEach(VideoPlayerManager.playbackFrameRatePresets, id: \.self) { fps in
+                                Button("\(Int(fps))") {
+                                    exportFrameRate = fps
                                 }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
                             }
-                            .pickerStyle(.menu)
-                            .frame(width: 100)
-
                             Button("Export Clip…") {
                                 playerManager.exportClip(outputFrameRate: exportFrameRate)
                             }
@@ -211,11 +258,12 @@ struct PlayerContentView: View {
                     .font(.system(.body, design: .monospaced))
                     .frame(minWidth: 56)
             }
-            if let src = playerManager.sourceFrameRate, src > 0 {
-                let playbackCurrent = CMTimeGetSeconds(playerManager.currentTime) * src / playerManager.playbackFrameRate
-                let playbackDuration = CMTimeGetSeconds(playerManager.duration) * src / playerManager.playbackFrameRate
+            if let src = playerManager.sourceFrameRate, src > 0, playerManager.playbackFrameRate != 0 {
+                let fps = playerManager.playbackFrameRate
+                let playbackCurrent = CMTimeGetSeconds(playerManager.currentTime) * src / fps
+                let playbackDuration = CMTimeGetSeconds(playerManager.duration) * src / abs(fps)
                 HStack(spacing: 4) {
-                    Text("At \(Int(playerManager.playbackFrameRate)) fps:")
+                    Text("At \(fps == fps.rounded() ? "\(Int(fps))" : String(format: "%.1f", fps)) fps\(fps < 0 ? " (reverse)" : ""):")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(timeString(CMTime(seconds: playbackCurrent, preferredTimescale: 600)))

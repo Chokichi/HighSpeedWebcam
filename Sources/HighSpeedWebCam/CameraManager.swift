@@ -3,6 +3,7 @@ import AppKit
 import CoreMedia
 import Foundation
 import Combine
+import QuartzCore
 
 enum RecordingFormat: String, CaseIterable {
     case h264 = "H.264"
@@ -35,6 +36,16 @@ final class CameraManager: ObservableObject {
     @Published var recordingFormat: RecordingFormat {
         didSet { UserDefaults.standard.set(recordingFormat.rawValue, forKey: Self.recordingFormatKey) }
     }
+
+    // Auto-capture (golf shot) mode
+    @Published var autoCaptureEnabled = false
+    @Published var autoCaptureArmed = false
+    @Published var autoCaptureTestModeActive = false
+    @Published var autoCaptureSettings = AutoCaptureSettings()
+    @Published var autoCaptureSmoothedDiff: Double = 0
+    @Published var autoCaptureLastSavedURL: URL?
+    /// When set, ContentView switches to Player tab and loads this URL (no Finder popup).
+    @Published var urlToPreviewInPlayer: URL?
 
     var supportedExposureModes: [AVCaptureDevice.ExposureMode] {
         guard let device = selectedDevice else { return [] }
@@ -73,8 +84,173 @@ final class CameraManager: ObservableObject {
     private var outputURL: URL?
     private var recordingTempURL: URL?
     private var delayedStartWorkItem: DispatchWorkItem?
+    private var autoCaptureDelegate: AutoCaptureDelegate?
 
     var captureSession: AVCaptureSession { session }
+
+    // MARK: - Auto-capture
+
+    func armAutoCapture() {
+        guard autoCaptureEnabled, !isRecording, selectedFormat != nil else { return }
+        autoCaptureArmed = true
+        sessionQueue.async { [weak self] in
+            self?.setupAutoCaptureDelegate()
+        }
+    }
+
+    func disarmAutoCapture() {
+        autoCaptureArmed = false
+        autoCaptureTestModeActive = false
+        sessionQueue.async { [weak self] in
+            self?.videoOutput?.setSampleBufferDelegate(nil, queue: nil)
+            self?.autoCaptureDelegate = nil
+        }
+    }
+
+    /// Starts auto-capture in test mode: plots difference over time, no clips saved.
+    func startAutoCaptureTestMode(onDataPoint: @escaping (CFTimeInterval, Double) -> Void, onPeak: @escaping (CFTimeInterval, Double) -> Void) {
+        guard autoCaptureEnabled, !isRecording, !autoCaptureArmed, selectedFormat != nil else { return }
+        autoCaptureArmed = true
+        autoCaptureTestModeActive = true
+        sessionQueue.async { [weak self] in
+            self?.setupAutoCaptureTestDelegate(onDataPoint: onDataPoint, onPeak: onPeak)
+        }
+    }
+
+    func stopAutoCaptureTestMode() {
+        disarmAutoCapture()
+    }
+
+    private func setupAutoCaptureDelegate() {
+        guard autoCaptureArmed, !autoCaptureTestModeActive, let format = selectedFormat, let output = videoOutput else { return }
+        let delegate = AutoCaptureDelegate(
+            settings: { [weak self] in self?.autoCaptureSettings ?? AutoCaptureSettings() },
+            format: format,
+            expectedFps: format.maxFps,
+            onTrigger: { [weak self] buffers, times, fps in
+                self?.saveAutoCaptureClip(buffers: buffers, times: times, fps: fps)
+            },
+            onStats: { [weak self] diff in
+                DispatchQueue.main.async { self?.autoCaptureSmoothedDiff = diff }
+            }
+        )
+        autoCaptureDelegate = delegate
+        output.setSampleBufferDelegate(delegate, queue: recordingQueue)
+    }
+
+    private func setupAutoCaptureTestDelegate(onDataPoint: @escaping (CFTimeInterval, Double) -> Void, onPeak: @escaping (CFTimeInterval, Double) -> Void) {
+        guard autoCaptureArmed, autoCaptureTestModeActive, let format = selectedFormat, let output = videoOutput else { return }
+        let delegate = AutoCaptureDelegate(
+            settings: { [weak self] in self?.autoCaptureSettings ?? AutoCaptureSettings() },
+            format: format,
+            expectedFps: format.maxFps,
+            onTrigger: { _, _, _ in },
+            onStats: { [weak self] diff in
+                DispatchQueue.main.async { self?.autoCaptureSmoothedDiff = diff }
+            },
+            onDataPoint: { ts, smoothed in
+                DispatchQueue.main.async { onDataPoint(ts, smoothed) }
+            },
+            onPeak: { ts, val in
+                DispatchQueue.main.async { onPeak(ts, val) }
+            }
+        )
+        autoCaptureDelegate = delegate
+        output.setSampleBufferDelegate(delegate, queue: recordingQueue)
+    }
+
+    private func saveAutoCaptureClip(buffers: [CVPixelBuffer], times: [CMTime], fps: Double) {
+        guard !buffers.isEmpty, !times.isEmpty else { return }
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "yyMMdd-HHmmss"
+        let dateStr = dateFormatter.string(from: Date())
+        let fileName = "Golf_\(Int(fps))fps_\(dateStr).mov"
+        let url = saveDirectory.appendingPathComponent(fileName)
+
+        let fmt = recordingFormat
+        let writeURL: URL
+        if fmt == .proResThenH264 {
+            writeURL = saveDirectory.appendingPathComponent("_capture_" + fileName)
+        } else {
+            writeURL = url
+        }
+
+        let format = selectedFormat!
+        let width = format.width
+        let height = format.height
+
+        let videoSettings: [String: Any]
+        if fmt == .h264 {
+            let bitrate = min(12_000_000, max(4_000_000, Int(width) * Int(height) * 120))
+            videoSettings = [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: bitrate,
+                    AVVideoExpectedSourceFrameRateKey: fps,
+                    AVVideoMaxKeyFrameIntervalKey: 1,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
+                    AVVideoAllowFrameReorderingKey: false
+                ]
+            ]
+        } else {
+            videoSettings = [
+                AVVideoCodecKey: AVVideoCodecType.proRes422Proxy,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height
+            ]
+        }
+
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+        )
+
+        guard let writer = try? AVAssetWriter(outputURL: writeURL, fileType: .mov) else {
+            Task { @MainActor in errorMessage = "Failed to create writer for auto-capture" }
+            return
+        }
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        let buffersToWrite = buffers
+        let timesToWrite = times
+
+        let t0 = timesToWrite.first ?? .zero
+        var frameIndex = 0
+        input.requestMediaDataWhenReady(on: recordingQueue) {
+            while input.isReadyForMoreMediaData, frameIndex < buffersToWrite.count {
+                let pt = CMTimeSubtract(timesToWrite[frameIndex], t0)
+                adaptor.append(buffersToWrite[frameIndex], withPresentationTime: pt)
+                frameIndex += 1
+            }
+            if frameIndex >= buffersToWrite.count {
+                input.markAsFinished()
+                writer.finishWriting {
+                    if fmt == .proResThenH264 {
+                        Self.transcodeProResToH264(from: writeURL, to: url, framesWritten: buffersToWrite.count, dropped: 0, droppedAtEncoder: 0, expectedFps: fps) {
+                            try? FileManager.default.removeItem(at: writeURL)
+                            Task { @MainActor in
+                                self.autoCaptureLastSavedURL = url
+                                self.urlToPreviewInPlayer = url
+                            }
+                        }
+                    } else {
+                        Self.addDroppedFramesMetadata(to: url, framesWritten: buffersToWrite.count, dropped: 0, droppedAtEncoder: 0, expectedFps: fps) {
+                            Task { @MainActor in
+                                self.autoCaptureLastSavedURL = url
+                                self.urlToPreviewInPlayer = url
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     func chooseSaveDirectory() {
         let panel = NSOpenPanel()
@@ -233,6 +409,7 @@ final class CameraManager: ObservableObject {
     }
 
     func stopSession() {
+        if autoCaptureArmed { disarmAutoCapture() }
         sessionQueue.async { [weak self] in
             self?.session.stopRunning()
         }
@@ -258,6 +435,7 @@ final class CameraManager: ObservableObject {
 
     func startRecording() {
         guard !isRecording, let format = selectedFormat else { return }
+        if autoCaptureArmed { disarmAutoCapture() }
 
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyMMdd-HHmm"
@@ -482,18 +660,18 @@ final class CameraManager: ObservableObject {
                     Self.transcodeProResToH264(from: tempURL, to: finalURL, framesWritten: s.framesWritten, dropped: s.dropped, droppedAtEncoder: s.droppedAtEncoder, expectedFps: s.expectedFps) {
                         try? FileManager.default.removeItem(at: tempURL)
                         Task { @MainActor in
-                            NSWorkspace.shared.activateFileViewerSelecting([finalURL])
+                            self.urlToPreviewInPlayer = finalURL
                         }
                     }
                 } else if let url, let stats {
                     Self.addDroppedFramesMetadata(to: url, framesWritten: stats.framesWritten, dropped: stats.dropped, droppedAtEncoder: stats.droppedAtEncoder, expectedFps: stats.expectedFps) {
                         Task { @MainActor in
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                            self.urlToPreviewInPlayer = url
                         }
                     }
                 } else if let url {
                     Task { @MainActor in
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                        self.urlToPreviewInPlayer = url
                     }
                 }
             }

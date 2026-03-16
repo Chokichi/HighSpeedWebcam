@@ -2,12 +2,20 @@ import AVFoundation
 import AppKit
 import SwiftUI
 
+private let seekModifierKey = "HighSpeedWebCam.seekModifier"
+private let seekModifierRange = 1...1000
+
 struct ContentView: View {
+    @AppStorage(seekModifierKey) private var seekModifier: Int = 10
     @State private var selectedTab = 0
     @StateObject private var camera = CameraManager()
     @StateObject private var fileExplorer = FileExplorerState()
     @StateObject private var playerManager = VideoPlayerManager()
     @StateObject private var uvcController = UVCController()
+    @StateObject private var autoCaptureTestState = AutoCaptureTestState()
+    @StateObject private var diffPlotState = AutoCaptureDiffPlotState()
+    @State private var diffPlotWindow: NSWindow?
+    @State private var diffPlotWindowDelegate: DiffPlotWindowDelegate?
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -15,9 +23,13 @@ struct ContentView: View {
                 .tabItem { Label("Camera", systemImage: "camera") }
                 .tag(0)
 
-            PlayerContentView(fileExplorer: fileExplorer, playerManager: playerManager)
+            PlayerContentView(fileExplorer: fileExplorer, playerManager: playerManager, seekModifier: $seekModifier)
                 .tabItem { Label("Player", systemImage: "play.rectangle") }
                 .tag(1)
+
+            AutoCaptureTestView(camera: camera, state: autoCaptureTestState)
+                .tabItem { Label("Auto-capture test", systemImage: "wand.and.stars") }
+                .tag(2)
         }
         .frame(minWidth: 400, minHeight: 400)
         .onChange(of: selectedTab) { newValue in
@@ -25,21 +37,38 @@ struct ContentView: View {
                 fileExplorer.loadVideoFiles()
             }
         }
+        .onChange(of: camera.urlToPreviewInPlayer) { url in
+            guard let url else { return }
+            selectedTab = 1
+            fileExplorer.recordDirectory(from: url)
+            playerManager.load(url: url)
+            camera.urlToPreviewInPlayer = nil
+        }
         .background(AppKeyMonitor(
             selectedTab: selectedTab,
+            seekModifier: min(max(seekModifier, seekModifierRange.lowerBound), seekModifierRange.upperBound),
+            onTabSwitchCameraPlayer: { selectedTab = (selectedTab == 0) ? 1 : 0 },
             onSpaceCamera: {
                 if camera.recordingCountdownRemaining != nil {
                     camera.cancelCountdown()
+                } else if camera.autoCaptureEnabled {
+                    if camera.autoCaptureArmed {
+                        camera.disarmAutoCapture()
+                    } else {
+                        camera.armAutoCapture()
+                    }
                 } else {
                     toggleRecording()
                 }
             },
             onSpacePlayer: { playerManager.togglePlayPause() },
-            onPlayerLeftDown: { playerManager.stepBackward() },
-            onPlayerRightDown: { playerManager.stepForward() },
+            onPlayerLeftDown: { playerManager.stepBackward(by: $0) },
+            onPlayerRightDown: { playerManager.stepForward(by: $0) },
             onPlayerSetIn: { playerManager.setClipInPoint() },
             onPlayerSetOut: { playerManager.setClipOutPoint() },
-            onPlayerCycleLoop: { playerManager.cycleLoopMode() }
+            onPlayerCycleLoop: { playerManager.cycleLoopMode() },
+            onTestLeftDown: { autoCaptureTestState.testClipPlayer.stepBackward(by: $0) },
+            onTestRightDown: { autoCaptureTestState.testClipPlayer.stepForward(by: $0) }
         ))
     }
 
@@ -77,9 +106,25 @@ struct ContentView: View {
             }
 
             VStack(spacing: 0) {
-                    CameraPreviewView(session: camera.captureSession)
-                        .frame(minWidth: 320, minHeight: 240)
-                        .background(Color.black)
+                    ZStack(alignment: .topLeading) {
+                        CameraPreviewView(session: camera.captureSession)
+                            .frame(minWidth: 320, minHeight: 240)
+                            .background(Color.black)
+
+                        if camera.autoCaptureEnabled, let format = camera.selectedFormat {
+                            ROIOverlayView(
+                                videoWidth: Int(format.width),
+                                videoHeight: Int(format.height),
+                                roi: Binding(
+                                    get: { camera.autoCaptureSettings.roi },
+                                    set: { var s = camera.autoCaptureSettings; s.roi = $0; camera.autoCaptureSettings = s }
+                                )
+                            )
+                            .frame(minWidth: 320, minHeight: 240)
+                            .allowsHitTesting(camera.autoCaptureEnabled && !camera.autoCaptureArmed)
+                        }
+
+                    }
 
                     Divider()
 
@@ -179,6 +224,8 @@ struct ContentView: View {
                             .disabled(camera.isRecording)
                     }
 
+                    autoCaptureSection
+
                     HStack {
                         Text("Save to:")
                         Text(camera.saveDirectory.path)
@@ -209,13 +256,28 @@ struct ContentView: View {
                             }
                         }
 
-                        Button(camera.isRecording ? "Stop Recording" : "Start Recording") {
-                            toggleRecording()
+                        if camera.autoCaptureEnabled {
+                            Button(camera.autoCaptureArmed ? "Disarm" : "Arm") {
+                                if camera.autoCaptureArmed {
+                                    camera.disarmAutoCapture()
+                                } else {
+                                    camera.armAutoCapture()
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(camera.autoCaptureArmed ? .orange : .accentColor)
+                            .keyboardShortcut(.space, modifiers: [])
+                            .disabled(camera.isRecording)
+                            .help(camera.autoCaptureArmed ? "Stop monitoring for triggers (Space)" : "Start monitoring ROI for motion (Space)")
+                        } else {
+                            Button(camera.isRecording ? "Stop Recording" : "Start Recording") {
+                                toggleRecording()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(camera.isRecording ? .red : .accentColor)
+                            .keyboardShortcut(.space, modifiers: [])
+                            .help("Start or stop recording (Space)")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(camera.isRecording ? .red : .accentColor)
-                        .keyboardShortcut(.space, modifiers: [])
-                        .help("Start or stop recording (Space)")
                     }
                 }
                 .padding()
@@ -255,12 +317,139 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder
+    private var autoCaptureSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Auto-capture (golf shot)", isOn: $camera.autoCaptureEnabled)
+                .disabled(camera.isRecording)
+                .help("Detect motion in ROI and save rolling buffer when triggered")
+
+            if camera.autoCaptureEnabled {
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Buffer: \(camera.autoCaptureSettings.bufferSize) frames")
+                            .font(.caption)
+                        Slider(value: Binding(
+                            get: { Double(camera.autoCaptureSettings.bufferSize) },
+                            set: { var s = camera.autoCaptureSettings; s.bufferSize = Int($0); camera.autoCaptureSettings = s }
+                        ), in: Double(AutoCaptureSettings.bufferSizeRange.lowerBound)...Double(AutoCaptureSettings.bufferSizeRange.upperBound), step: 10)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Smoothing: \(camera.autoCaptureSettings.smoothingWindow) frames")
+                            .font(.caption)
+                        Slider(value: Binding(
+                            get: { Double(camera.autoCaptureSettings.smoothingWindow) },
+                            set: { var s = camera.autoCaptureSettings; s.smoothingWindow = Int($0); camera.autoCaptureSettings = s }
+                        ), in: Double(AutoCaptureSettings.smoothingRange.lowerBound)...Double(AutoCaptureSettings.smoothingRange.upperBound), step: 2)
+                    }
+                }
+
+                HStack(spacing: 16) {
+                    HStack {
+                        Text("Threshold:")
+                        TextField("", value: Binding(
+                            get: { camera.autoCaptureSettings.changeThreshold },
+                            set: { var s = camera.autoCaptureSettings; s.changeThreshold = $0; camera.autoCaptureSettings = s }
+                        ), format: .number)
+                            .frame(width: 50)
+                    }
+                    .help("Higher = less sensitive")
+
+                    HStack {
+                        Text("Cooldown (sec):")
+                        TextField("", value: Binding(
+                            get: { camera.autoCaptureSettings.cooldownSeconds },
+                            set: { var s = camera.autoCaptureSettings; s.cooldownSeconds = $0; camera.autoCaptureSettings = s }
+                        ), format: .number)
+                            .frame(width: 50)
+                    }
+                    .help("Seconds to wait before next trigger")
+
+                    Button("Test") {
+                        openDiffPlotWindow()
+                    }
+                    .disabled(camera.isRecording || camera.autoCaptureArmed || camera.selectedFormat == nil)
+                    .help("Open live plot of ROI difference (no clips saved)")
+
+                    if camera.autoCaptureArmed {
+                        Text("Armed • diff: \(camera.autoCaptureSmoothedDiff, specifier: "%.1f")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if camera.autoCaptureTestModeActive {
+                        Text("Test mode • diff: \(camera.autoCaptureSmoothedDiff, specifier: "%.1f")")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if let url = camera.autoCaptureLastSavedURL {
+                        Text("Saved: \(url.lastPathComponent)")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+        }
+    }
+
     private func toggleRecording() {
         if camera.isRecording {
             camera.stopRecording()
         } else {
             camera.startRecording()
         }
+    }
+
+    private func openDiffPlotWindow() {
+        if let existing = diffPlotWindow {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        diffPlotState.xMaxSeconds = 10
+        let view = AutoCaptureDiffPlotView(
+            state: diffPlotState,
+            camera: camera,
+            onStart: {
+                diffPlotState.start()
+                camera.startAutoCaptureTestMode(
+                    onDataPoint: { [diffPlotState] ts, d in
+                        diffPlotState.addPoint(timestamp: ts, diff: d)
+                    },
+                    onPeak: { [diffPlotState] ts, v in
+                        diffPlotState.recordPeak(timestamp: ts, value: v)
+                    }
+                )
+            },
+            onStop: {
+                camera.stopAutoCaptureTestMode()
+                diffPlotState.stop()
+            }
+        )
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = CGRect(x: 0, y: 0, width: 520, height: 420)
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 520, height: 420),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "ROI Difference Test"
+        window.contentView = hosting
+        window.center()
+        window.isReleasedWhenClosed = false
+        let delegate = DiffPlotWindowDelegate(onClose: {
+            diffPlotWindow = nil
+            diffPlotWindowDelegate = nil
+            if camera.autoCaptureTestModeActive {
+                camera.stopAutoCaptureTestMode()
+                diffPlotState.stop()
+            }
+        })
+        diffPlotWindowDelegate = delegate
+        window.delegate = delegate
+        window.makeKeyAndOrderFront(nil)
+        diffPlotWindow = window
     }
 
     private func exposureModeName(_ mode: AVCaptureDevice.ExposureMode) -> String {
@@ -271,6 +460,14 @@ struct ContentView: View {
         case .custom: return "Custom"
         @unknown default: return "Unknown"
         }
+    }
+}
+
+private final class DiffPlotWindowDelegate: NSObject, NSWindowDelegate {
+    let onClose: () -> Void
+    init(onClose: @escaping () -> Void) { self.onClose = onClose }
+    func windowWillClose(_ notification: Notification) {
+        onClose()
     }
 }
 
@@ -429,20 +626,26 @@ struct UVControlPanel: View {
     }
 }
 
-// Key codes: Space=49, Left=123, Right=124, i=34, o=31, l=37
+// Key codes: Space=49, Tab=48, Left=123, Right=124, i=34, o=31, l=37
 private struct AppKeyMonitor: NSViewRepresentable {
     let selectedTab: Int
+    let seekModifier: Int
+    let onTabSwitchCameraPlayer: () -> Void
     let onSpaceCamera: () -> Void
     let onSpacePlayer: () -> Void
-    let onPlayerLeftDown: () -> Void
-    let onPlayerRightDown: () -> Void
+    let onPlayerLeftDown: (Int) -> Void
+    let onPlayerRightDown: (Int) -> Void
     let onPlayerSetIn: () -> Void
     let onPlayerSetOut: () -> Void
     let onPlayerCycleLoop: () -> Void
+    let onTestLeftDown: (Int) -> Void
+    let onTestRightDown: (Int) -> Void
 
     func makeNSView(context: Context) -> NSView {
         let view = AppKeyMonitorView()
         view.selectedTab = selectedTab
+        view.seekModifier = seekModifier
+        view.onTabSwitchCameraPlayer = onTabSwitchCameraPlayer
         view.onSpaceCamera = onSpaceCamera
         view.onSpacePlayer = onSpacePlayer
         view.onPlayerLeftDown = onPlayerLeftDown
@@ -450,12 +653,16 @@ private struct AppKeyMonitor: NSViewRepresentable {
         view.onPlayerSetIn = onPlayerSetIn
         view.onPlayerSetOut = onPlayerSetOut
         view.onPlayerCycleLoop = onPlayerCycleLoop
+        view.onTestLeftDown = onTestLeftDown
+        view.onTestRightDown = onTestRightDown
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let view = nsView as? AppKeyMonitorView else { return }
         view.selectedTab = selectedTab
+        view.seekModifier = seekModifier
+        view.onTabSwitchCameraPlayer = onTabSwitchCameraPlayer
         view.onSpaceCamera = onSpaceCamera
         view.onSpacePlayer = onSpacePlayer
         view.onPlayerLeftDown = onPlayerLeftDown
@@ -463,18 +670,24 @@ private struct AppKeyMonitor: NSViewRepresentable {
         view.onPlayerSetIn = onPlayerSetIn
         view.onPlayerSetOut = onPlayerSetOut
         view.onPlayerCycleLoop = onPlayerCycleLoop
+        view.onTestLeftDown = onTestLeftDown
+        view.onTestRightDown = onTestRightDown
     }
 }
 
 private class AppKeyMonitorView: NSView {
     var selectedTab: Int = 0
+    var seekModifier: Int = 10
+    var onTabSwitchCameraPlayer: (() -> Void)?
     var onSpaceCamera: (() -> Void)?
     var onSpacePlayer: (() -> Void)?
-    var onPlayerLeftDown: (() -> Void)?
-    var onPlayerRightDown: (() -> Void)?
+    var onPlayerLeftDown: ((Int) -> Void)?
+    var onPlayerRightDown: ((Int) -> Void)?
     var onPlayerSetIn: (() -> Void)?
     var onPlayerSetOut: (() -> Void)?
     var onPlayerCycleLoop: (() -> Void)?
+    var onTestLeftDown: ((Int) -> Void)?
+    var onTestRightDown: ((Int) -> Void)?
     private var keyMonitor: Any?
     private var scrubTimer: Timer?
     private var scrubDirection: Int = 0  // -1 left, 1 right, 0 none
@@ -490,6 +703,15 @@ private class AppKeyMonitorView: NSView {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self else { return event }
             switch event.keyCode {
+            case 48:  // Tab – switch between Camera and Player (skip if focus is in a text field)
+                if event.type == .keyDown, !event.isARepeat {
+                    let firstResponder = NSApp.keyWindow?.firstResponder
+                    if !(firstResponder is NSTextView) {
+                        DispatchQueue.main.async { self.onTabSwitchCameraPlayer?() }
+                        return nil
+                    }
+                }
+                return event
             case 49:  // Space – act only on keyUp to avoid double-toggle; consume keyDown too to prevent system beep
                 guard event.type == .keyUp, !event.isARepeat else {
                     return (selectedTab == 0 || selectedTab == 1) ? nil : event
@@ -505,28 +727,30 @@ private class AppKeyMonitorView: NSView {
                 return nil
             case 123:  // Left
                 if event.type == .keyDown {
-                    if event.isARepeat {
-                        startScrub(direction: -1)
-                    } else {
-                        stopScrub()
-                        DispatchQueue.main.async { self.onPlayerLeftDown?() }
+                    let stepCount = event.modifierFlags.contains(.shift)
+                        ? min(max(seekModifier, seekModifierRange.lowerBound), seekModifierRange.upperBound) : 1
+                    if selectedTab == 2 {
+                        if event.isARepeat { startScrub(direction: -1, testMode: true, fast: stepCount > 1) }
+                        else { stopScrub(); DispatchQueue.main.async { self.onTestLeftDown?(stepCount) } }
+                        return nil
                     }
-                } else {
-                    stopScrub()
-                }
-                return selectedTab == 1 ? nil : event
+                    if event.isARepeat { startScrub(direction: -1, testMode: false, fast: stepCount > 1) }
+                    else { stopScrub(); DispatchQueue.main.async { self.onPlayerLeftDown?(stepCount) } }
+                } else { stopScrub() }
+                return (selectedTab == 1 || selectedTab == 2) ? nil : event
             case 124:  // Right
                 if event.type == .keyDown {
-                    if event.isARepeat {
-                        startScrub(direction: 1)
-                    } else {
-                        stopScrub()
-                        DispatchQueue.main.async { self.onPlayerRightDown?() }
+                    let stepCount = event.modifierFlags.contains(.shift)
+                        ? min(max(seekModifier, seekModifierRange.lowerBound), seekModifierRange.upperBound) : 1
+                    if selectedTab == 2 {
+                        if event.isARepeat { startScrub(direction: 1, testMode: true, fast: stepCount > 1) }
+                        else { stopScrub(); DispatchQueue.main.async { self.onTestRightDown?(stepCount) } }
+                        return nil
                     }
-                } else {
-                    stopScrub()
-                }
-                return selectedTab == 1 ? nil : event
+                    if event.isARepeat { startScrub(direction: 1, testMode: false, fast: stepCount > 1) }
+                    else { stopScrub(); DispatchQueue.main.async { self.onPlayerRightDown?(stepCount) } }
+                } else { stopScrub() }
+                return (selectedTab == 1 || selectedTab == 2) ? nil : event
             case 34:  // i
                 if event.type == .keyDown, selectedTab == 1 {
                     NSApp.keyWindow?.makeFirstResponder(nil)
@@ -554,16 +778,25 @@ private class AppKeyMonitorView: NSView {
         }
     }
 
-    private func startScrub(direction: Int) {
-        guard scrubDirection != direction else { return }
+    private var scrubTestMode = false
+    private var scrubFast = false
+
+    private func startScrub(direction: Int, testMode: Bool = false, fast: Bool = false) {
+        guard scrubDirection != direction || scrubTestMode != testMode || scrubFast != fast else { return }
         stopScrub()
         scrubDirection = direction
+        scrubTestMode = testMode
+        scrubFast = fast
+        let stepCount = fast ? min(max(seekModifier, seekModifierRange.lowerBound), seekModifierRange.upperBound) : 1
         scrubTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             DispatchQueue.main.async {
-                if self?.scrubDirection == -1 {
-                    self?.onPlayerLeftDown?()
-                } else if self?.scrubDirection == 1 {
-                    self?.onPlayerRightDown?()
+                guard let self else { return }
+                if self.scrubTestMode {
+                    if self.scrubDirection == -1 { self.onTestLeftDown?(stepCount) }
+                    else if self.scrubDirection == 1 { self.onTestRightDown?(stepCount) }
+                } else {
+                    if self.scrubDirection == -1 { self.onPlayerLeftDown?(stepCount) }
+                    else if self.scrubDirection == 1 { self.onPlayerRightDown?(stepCount) }
                 }
             }
         }
